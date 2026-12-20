@@ -1,15 +1,23 @@
 # Changelog
 
-Releases are date-tagged (`vYYYY.MM.DD-N`) and cut automatically by the
-gated release pipeline (`.github/workflows/release.yml`) on every change
-to the app that passes build, smoke test and CVE gates — there is no
-manual version number. This file tracks notable changes between those
-automatic releases; a release's own security posture is in its release
-notes (generated from the security gate summary).
+Releases are semver-tagged (`vX.Y.Z`), the same flow as ocsp-monitor and
+crl-monitor: run the **release-cut** workflow (choose patch/minor/major),
+and the chain bumps `__version__` in `app/main.py`, rolls this file's
+`Unreleased` section into a dated version section, merges the prep PR,
+tags, and runs the gated build (`release.yml` — pass/questionable/fail
+verdicts). A release's security posture is in its release notes
+(generated from the security gate summary).
 
-Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
+Format follows [Keep a Changelog](https://keepachangelog.com/);
+`## vX.Y.Z - YYYY-MM-DD` headings are rolled by
+`scripts/release_prep.py`.
 
 ## Unreleased
+
+## v1.0.0 - 2026-12-20
+
+First semver release, superseding the date-tagged builds
+(`vYYYY.MM.DD-N`, through `v2026.12.20-8`).
 
 ### Added
 - Test suite (`tests/`) covering the validation engine (in-memory test CA:

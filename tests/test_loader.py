@@ -63,4 +63,7 @@ def test_healthz_reports_anchor_count(load_app):
     client = TestClient(module.app)
     resp = client.get("/healthz")
     assert resp.status_code == 200
-    assert resp.json() == {"ok": True, "anchors_loaded": 1}
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["anchors_loaded"] == 1
+    assert body["version"] == module.__version__

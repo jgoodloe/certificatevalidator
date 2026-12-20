@@ -1,8 +1,9 @@
-# Gated release pipeline.
+# Gated release pipeline (semver, same model as ocsp-monitor / crl-monitor).
 #
-# Triggered by: merges to the default branch that touch the app, a manual
-# dispatch, or cve-watch.yml when a fix becomes available for a vulnerability
-# in the released image.
+# Triggered by: a vX.Y.Z tag (created by release-tag.yml after a release-cut),
+# a manual dispatch on a tag ref, or cve-watch.yml re-dispatching the released
+# tag when a base-image fix becomes available. Versions come from
+# __version__ in app/main.py; a tag that disagrees with it is refused.
 #
 # Nothing is released unless EVERYTHING passes:
 #   build (with pull: true, so patched base images are picked up)
@@ -22,11 +23,7 @@ name: release
 
 on:
   push:
-    branches: [main, master, claude/project-build-bqm2qy]
-    paths:
-      - "app/**"
-      - ".github/workflows/release.yml"
-      - "scripts/security-gate.sh"
+    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       reason:
@@ -61,9 +58,52 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Compute version tag
+      - name: Determine release tag (must match __version__)
         id: ver
-        run: echo "tag=v$(date -u +%Y.%m.%d)-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          FILE_VER=$(sed -nE 's/^__version__ = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' app/main.py | head -1)
+          if [ -z "$FILE_VER" ]; then
+            echo "::error::Could not read __version__ from app/main.py"
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+            if [ "$TAG" != "v$FILE_VER" ]; then
+              echo "::error::Tag $TAG does not match __version__ $FILE_VER in app/main.py — refusing a mislabeled release."
+              exit 1
+            fi
+          else
+            # Dispatched on a branch: only valid as a rebuild of a version
+            # that is already tagged at this exact commit.
+            TAG="v$FILE_VER"
+            TAG_SHA=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null || true)
+            if [ -z "$TAG_SHA" ]; then
+              echo "::error::Dispatched on a branch, but tag $TAG does not exist. Cut a release with release-cut.yml (or tag this commit with release-tag.yml) instead."
+              exit 1
+            fi
+            if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag $TAG points at $TAG_SHA, not this commit. To rebuild the released version, dispatch release.yml on refs/tags/$TAG."
+              exit 1
+            fi
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Look up any existing release for this tag
+        id: rel
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          # Rebuilds re-run this pipeline for an existing tag; drafts are
+          # visible because the job token has contents: write.
+          state=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq "[.[] | select(.tag_name==\"$TAG\")][0] | if . == null then \"none\" elif .draft then \"draft\" else \"published\" end" \
+            | head -1)
+          [ -n "$state" ] || state=none
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "Existing release for $TAG: $state"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -145,15 +185,31 @@ jobs:
         env:
           TAG: ${{ steps.ver.outputs.tag }}
           REASON: ${{ inputs.reason || '' }}
+          REL_STATE: ${{ steps.rel.outputs.state }}
         run: |
           {
             echo "Image: \`$IMAGE:$TAG\` (also \`:latest\`)"
             echo "Commit: ${{ github.sha }}"
             echo "Trigger: ${{ github.event_name }} $REASON"
             echo
+            # The CHANGELOG section for this version, when present.
+            awk -v ver="$TAG" 'BEGIN{found=0}
+              !found && index($0, "## " ver " ") == 1 {found=1; next}
+              found && /^## / {exit}
+              found {print}' CHANGELOG.md
+            echo
             cat security-summary.md
           } > release-notes.md
-          gh release create "$TAG" --title "$TAG" --notes-file release-notes.md
+          case "$REL_STATE" in
+            none)
+              gh release create "$TAG" --title "$TAG" --notes-file release-notes.md ;;
+            draft)
+              # A rebuild of a formerly questionable tag now passes: promote it.
+              gh release edit "$TAG" --draft=false --notes-file release-notes.md ;;
+            published)
+              # Security rebuild of a released version: refresh the notes.
+              gh release edit "$TAG" --notes-file release-notes.md ;;
+          esac
           # A successful release resolves any standing release-blocked alert.
           for n in $(gh issue list --label release-blocked --state open \
                        --json number --jq '.[].number'); do
@@ -161,7 +217,9 @@ jobs:
           done
 
       - name: Push image (questionable — :vTAG only, :latest untouched)
-        if: steps.gate.outputs.verdict == 'questionable'
+        # Never overwrite a PUBLISHED version's image with a questionable
+        # rebuild; that case only alerts (step below).
+        if: steps.gate.outputs.verdict == 'questionable' && steps.rel.outputs.state != 'published'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./app
@@ -173,9 +231,10 @@ jobs:
           cache-from: type=gha
 
       - name: Draft release + ask the owner (no fix released for findings)
-        if: steps.gate.outputs.verdict == 'questionable'
+        if: steps.gate.outputs.verdict == 'questionable' && steps.rel.outputs.state != 'published'
         env:
           TAG: ${{ steps.ver.outputs.tag }}
+          REL_STATE: ${{ steps.rel.outputs.state }}
         run: |
           {
             echo "Image: \`$IMAGE:$TAG\` (NOT tagged latest)"
@@ -183,7 +242,11 @@ jobs:
             echo
             cat security-summary.md
           } > release-notes.md
-          gh release create "$TAG" --title "$TAG" --draft --notes-file release-notes.md
+          if [ "$REL_STATE" = "draft" ]; then
+            gh release edit "$TAG" --notes-file release-notes.md   # stays draft
+          else
+            gh release create "$TAG" --title "$TAG" --draft --notes-file release-notes.md
+          fi
           {
             echo "Build \`$TAG\` passed build + smoke tests, but the CVE scan found"
             echo "HIGH/CRITICAL vulnerabilities that have **no released fix** —"
@@ -205,6 +268,23 @@ jobs:
                        --json number --jq '.[].number'); do
             gh issue close "$n" --comment "No longer blocked: build $TAG has no fixable findings. The remaining decision is tracked in the release-decision issue."
           done
+
+      - name: Alert only (questionable rebuild of a published release)
+        if: steps.gate.outputs.verdict == 'questionable' && steps.rel.outputs.state == 'published'
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          {
+            echo "A rebuild of **published** release \`$TAG\` came back questionable"
+            echo "(HIGH/CRITICAL findings with no released fix). The existing"
+            echo "release and its images were left untouched."
+            echo
+            cat security-summary.md
+            echo
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > alert-body.md
+          ./scripts/alert.sh release-decision \
+            "Questionable rebuild of published $TAG — images left as-is" alert-body.md
 
       - name: Block release (fixable vulnerabilities present)
         if: steps.gate.outputs.verdict == 'fail'

@@ -37,7 +37,11 @@ from cryptography.x509.oid import ExtensionOID, NameOID
 from pyhanko_certvalidator import CertificateValidator, ValidationContext
 from pyhanko_certvalidator.errors import PathValidationError, RevokedError
 
-app = FastAPI(title="PIV Certificate Validator")
+# Single source of truth for the release version. release-cut.yml bumps it,
+# release-tag.yml tags v<this>, and release.yml refuses a mismatched tag.
+__version__ = "1.0.0"
+
+app = FastAPI(title="PIV Certificate Validator", version=__version__)
 
 TRUST_DIR = os.environ.get("TRUST_DIR", "/trust/anchors")
 INTERMEDIATE_DIR = os.environ.get("INTERMEDIATE_DIR", "/trust/intermediates")
@@ -414,4 +418,8 @@ def _render(payload: dict, details_only: bool):
 
 @app.get("/healthz")
 async def healthz():
-    return {"ok": True, "anchors_loaded": len(_load_certs_from_dir(TRUST_DIR))}
+    return {
+        "ok": True,
+        "version": __version__,
+        "anchors_loaded": len(_load_certs_from_dir(TRUST_DIR)),
+    }

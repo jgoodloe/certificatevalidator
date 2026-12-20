@@ -1,7 +1,7 @@
 # Weekly GHCR retention for the validator-app package.
 #
-# Every release pushes a :vYYYY.MM.DD-N image, so versions accumulate
-# forever without this. Policy:
+# Every release pushes a :vX.Y.Z image (plus historical :vYYYY.MM.DD-N
+# date tags), so versions accumulate forever without this. Policy:
 #   - NEVER delete untagged versions (multi-arch/attestation child
 #     manifests are untagged but still referenced).
 #   - Keep anything tagged :latest.

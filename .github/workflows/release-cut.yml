@@ -1,0 +1,118 @@
+# Manually start a release (same flow as ocsp-monitor / crl-monitor).
+#
+# Bumps __version__ in app/main.py, rolls CHANGELOG.md (Unreleased -> dated
+# vX.Y.Z section), pushes a release-prep/vX.Y.Z branch, opens a PR, and
+# enables auto-merge. When that PR merges with the squash subject
+# "Prepare release vX.Y.Z", release-tag.yml creates tag vX.Y.Z, which runs
+# the gated release pipeline (release.yml).
+#
+# RELEASE_TOKEN (fine-grained PAT: Contents R/W + Pull requests R/W) makes
+# this zero-click: the PR is authored by you, so its CI runs and reports the
+# required check, and its merge fires release-tag.yml. Without it the flow
+# still works, just slower: ci.yml is dispatched onto the branch so the
+# required check reports, and the daily cve-watch self-heal creates the tag
+# after the merge (GITHUB_TOKEN merges emit no push event).
+name: release-cut
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Semver bump for this release"
+        required: true
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: read
+
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # push the release-prep branch
+      pull-requests: write  # open the PR, enable auto-merge
+      actions: write        # dispatch ci.yml in the GITHUB_TOKEN fallback
+    steps:
+      - name: Select token (prefer RELEASE_TOKEN)
+        id: tok
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if [ -n "$RELEASE_TOKEN" ]; then
+            echo "using=release" >> "$GITHUB_OUTPUT"
+            echo "Using RELEASE_TOKEN (PR authored by you; zero-click flow)."
+          else
+            echo "using=github" >> "$GITHUB_OUTPUT"
+            echo "::warning::RELEASE_TOKEN is not set — falling back to GITHUB_TOKEN. The prep PR is authored by github-actions[bot]; ci.yml is dispatched onto the branch so the required check still reports, but the merge will not fire release-tag.yml — the daily cve-watch self-heal tags it instead (or dispatch release-tag.yml manually). Add a fine-grained PAT named RELEASE_TOKEN (Contents: R/W, Pull requests: R/W) for the immediate zero-click flow."
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Persist the chosen token so `git push` is authenticated as its
+          # owner (branch/commit/PR attributed to you when the PAT is set).
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Bump version and roll the changelog
+        id: prep
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          NEW=$(python3 scripts/release_prep.py "$BUMP")
+          echo "version=$NEW" >> "$GITHUB_OUTPUT"
+          echo "Prepared release v$NEW ($BUMP bump)."
+
+      - name: Commit, push branch, open PR, enable auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          USING: ${{ steps.tok.outputs.using }}
+          VERSION: ${{ steps.prep.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          BRANCH="release-prep/v${VERSION}"
+
+          # Attribute the commit to the acting token's user when possible.
+          # NB: UID is a read-only bash var, so use a different name.
+          LOGIN=$(gh api user --jq .login 2>/dev/null || echo "github-actions[bot]")
+          ACTOR_ID=$(gh api user --jq .id 2>/dev/null || echo "41898282")
+          git config user.name "$LOGIN"
+          git config user.email "${ACTOR_ID}+${LOGIN}@users.noreply.github.com"
+
+          git switch -c "$BRANCH"
+          git add app/main.py CHANGELOG.md
+          git commit -m "Prepare release v${VERSION}"
+          git push -u origin "$BRANCH"
+
+          # No leading indentation in the body (4+ spaces renders as code).
+          BODY=$(printf '%s\n' \
+            "Automated release prep for **v${VERSION}**: bumps \`__version__\` in \`app/main.py\` and rolls \`CHANGELOG.md\`." \
+            "" \
+            "On merge (squash subject \`Prepare release v${VERSION}\`), release-tag.yml creates tag \`v${VERSION}\`, which triggers the gated release pipeline (release.yml).")
+          PR_URL=$(gh pr create --base "$BASE" --head "$BRANCH" \
+            --title "Prepare release v${VERSION}" --body "$BODY")
+          echo "Opened $PR_URL"
+
+          if [ "$USING" = "release" ]; then
+            # --subject forces the squash commit to start with the trigger
+            # phrase regardless of the repo's default squash message setting.
+            if gh pr merge --auto --squash \
+                 --subject "Prepare release v${VERSION}" "$PR_URL"; then
+              echo "Auto-merge enabled; the PR merges once required checks pass."
+            else
+              echo "::warning::Could not enable auto-merge. Check that 'Allow auto-merge' is on and the ruleset requires the validate check. The prep PR is open — merge it (squash, subject 'Prepare release v${VERSION}') to continue."
+            fi
+          else
+            # Bot PRs don't get CI runs; dispatch ci.yml onto the branch so
+            # the required `validate` check reports on the head commit.
+            gh workflow run ci.yml --ref "$BRANCH" || true
+            if gh pr merge --auto --squash \
+                 --subject "Prepare release v${VERSION}" "$PR_URL"; then
+              echo "Auto-merge enabled. After the merge, the daily cve-watch self-heal creates the tag (or dispatch release-tag.yml manually for an immediate release)."
+            else
+              echo "::warning::Could not enable auto-merge — merge the PR manually (squash, subject 'Prepare release v${VERSION}'), then dispatch release-tag.yml."
+            fi
+          fi

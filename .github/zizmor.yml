@@ -1,6 +1,11 @@
 # zizmor configuration. Hash-pinning of actions is enforced by zizmor's
 # default unpinned-uses audit — nothing to configure for that.
 rules:
+  artipacked:
+    # release-cut.yml must persist its (PAT or GITHUB_TOKEN) credential:
+    # the job pushes the release-prep branch with git. It uploads no
+    # artifacts, which is the leak artipacked guards against.
+    ignore: [release-cut.yml]
   dangerous-triggers:
     # ci-health.yml uses workflow_run, but never checks out or executes
     # code from the triggering ref: it only reads the run's conclusion,

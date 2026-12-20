@@ -199,31 +199,47 @@ image-based redeploys.)
 
 ## Builds, security gates & releases
 
-Nothing becomes a release unless everything passes. The pipeline
-(`.github/workflows/release.yml`) runs on every default-branch change to
-`app/**`, on manual dispatch, and whenever `cve-watch` finds a fixable
-vulnerability in the deployed image:
+Releases are **semver-tagged** (`vX.Y.Z`), the same flow as ocsp-monitor
+and crl-monitor, with `__version__` in `app/main.py` as the single source
+of truth. To cut one: *Actions → release-cut → Run workflow*, choose
+patch/minor/major. The chain is then hands-off:
 
 ```
-build (pull: patched base image; digest-pinned python:3.12-slim)
-  -> smoke test (container really serves /healthz)
-  -> CVE scan (pip-audit + Trivy, HIGH/CRITICAL)
-  -> verdict:
-     pass          -> push ghcr image :vTAG + :latest (with SBOM +
-                      provenance attestation), publish release
-     questionable  -> vulns with NO released fix: push :vTAG only, create a
-                      DRAFT release, open an issue assigned to you — YOU
-                      decide; publishing the draft retags :latest
-     fail          -> fixable CVEs or broken build: NO release, issue alert
+release-cut  (bumps __version__, rolls CHANGELOG, opens a release-prep PR,
+              enables auto-merge — gated by the same `validate` check)
+  -> release-tag  (on the "Prepare release vX.Y.Z" merge: creates tag vX.Y.Z)
+  -> release.yml  (on the tag) — nothing is released unless everything passes:
+       build (pull: patched base image; digest-pinned python:3.12-slim)
+       -> smoke test (container really serves /healthz)
+       -> CVE scan (pip-audit + Trivy, HIGH/CRITICAL)
+       -> verdict:
+          pass          -> push ghcr :vX.Y.Z + :latest (SBOM + provenance
+                           attestation), publish release (notes = CHANGELOG
+                           section + security summary)
+          questionable  -> vulns with NO released fix: push :vX.Y.Z only,
+                           DRAFT release + issue assigned to you — YOU
+                           decide; publishing the draft retags :latest
+          fail          -> fixable CVEs or broken build: NO release, alert
 ```
+
+A tag that doesn't match `__version__` is refused, and a questionable
+rebuild of an already-published version never touches its images.
+
+**`RELEASE_TOKEN` (optional but recommended):** a fine-grained PAT
+(this repo; *Contents* and *Pull requests* read/write) makes the chain
+immediate — the prep PR is authored by you, so its merge fires the tag
+workflow. Without it everything still lands: ci is dispatched onto the
+prep branch so the required check reports, and the daily `cve-watch`
+self-heal creates any missing tag (up to a day's delay).
 
 - **PRs are gated too**: `ci.yml` runs the same CVE gate, so an update that
   introduces a fixable HIGH/CRITICAL vulnerability can't even merge.
 - **Rebuild-on-patch**: `cve-watch.yml` scans the *released* image daily.
-  When a fix becomes available for a HIGH/CRITICAL finding, it triggers a
-  rebuild automatically (patched OS packages come from `--pull`; patched
-  Python libraries arrive as Dependabot PRs that auto-merge and trigger
-  their own release). You stop being vulnerable without touching anything.
+  When a fix becomes available for a HIGH/CRITICAL finding it acts on its
+  own: an OS/base-image fix rebuilds the released tag in place (same code,
+  patched base); a dependency fix that auto-merged onto the branch gets a
+  patch release cut automatically. You stop being vulnerable without
+  touching anything.
 - **Alerts** are GitHub issues assigned to you, labeled `release-blocked`,
   `release-decision`, or `security-rebuild` (deduplicated — repeated runs
   comment on the open issue instead of spamming new ones).

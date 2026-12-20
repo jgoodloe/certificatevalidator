@@ -1,0 +1,88 @@
+# When a "Prepare release vX.Y.Z" commit lands on the default branch (from
+# release-cut's merged PR), create the matching git tag; the tag triggers
+# release.yml (the gated build/publish pipeline).
+#
+# Token subtlety: a ref created with GITHUB_TOKEN does not trigger other
+# workflows. With RELEASE_TOKEN (fine-grained PAT) the tag push fires
+# release.yml natively; without it, the tag is created with GITHUB_TOKEN and
+# release.yml is dispatched explicitly on the tag ref instead — an explicit
+# workflow_dispatch is exempt from the recursion guard, so the flow works
+# either way.
+#
+# workflow_dispatch path: tags v<__version__> (read from app/main.py) at the
+# current default-branch HEAD. Used by the daily cve-watch self-heal and for
+# manual recovery.
+name: release-tag
+
+on:
+  push:
+    branches: [main, master, claude/project-build-bqm2qy]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.head_commit.message, 'Prepare release v')
+    permissions:
+      contents: write # create the tag ref
+      actions: write  # dispatch release.yml in the GITHUB_TOKEN fallback
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create the release tag
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          MSG: ${{ github.event.head_commit.message || '' }}
+          SHA: ${{ github.sha }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            # Manual/self-heal path: tag the version the checkout declares.
+            VER=$(sed -nE 's/^__version__ = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' app/main.py | head -1)
+            if [ -z "$VER" ]; then
+              echo "::error::Could not read __version__ from app/main.py"
+              exit 1
+            fi
+            TAG="v$VER"
+          else
+            # Parse "vX.Y.Z" from the squash-merge commit subject.
+            TAG=$(printf '%s\n' "$MSG" | head -1 \
+              | sed -nE 's/^Prepare release (v[0-9]+\.[0-9]+\.[0-9]+).*/\1/p')
+            if [ -z "$TAG" ]; then
+              echo "::error::Could not parse a vX.Y.Z version from head commit subject: $MSG"
+              exit 1
+            fi
+          fi
+          echo "Release tag: $TAG at $SHA"
+
+          # Idempotent: skip if the tag already exists.
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists; nothing to do."
+            exit 0
+          fi
+
+          gh api --method POST "repos/$GH_REPO/git/refs" \
+            -f ref="refs/tags/$TAG" \
+            -f sha="$SHA"
+
+          if [ -n "${RELEASE_TOKEN:-}" ]; then
+            echo "Created $TAG with RELEASE_TOKEN — the tag push triggers release.yml."
+          else
+            # GITHUB_TOKEN tags emit no push event; dispatch the pipeline
+            # explicitly on the tag ref instead (workflow_dispatch is exempt
+            # from the recursion guard).
+            gh workflow run release.yml \
+              --ref "refs/tags/$TAG" -f reason="tag $TAG (dispatched by release-tag.yml)"
+            echo "Created $TAG with GITHUB_TOKEN and dispatched release.yml on it."
+          fi
