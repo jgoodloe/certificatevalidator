@@ -11,4 +11,12 @@
 #     statement: >-
 #       Why this is accepted (affected component, why it is not
 #       exploitable here, revisit trigger).
-vulnerabilities: []
+vulnerabilities:
+  - id: CVE-2025-47273
+    statement: >-
+      SEC-ACCEPT-001 (issue #27): flags pip's vendored pkg_resources copy
+      (pip/_vendor, declared setuptools==70.3.0 in pip's vendor.txt), not
+      an installed setuptools — the image installs setuptools>=78.1.1.
+      The vendored copy is never imported by the app, and the CVE needs
+      easy_install/package_index usage. Remove when pip's vendor.txt
+      bumps past 78.1.1.

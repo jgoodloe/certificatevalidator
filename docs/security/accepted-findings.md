@@ -28,7 +28,23 @@ Trivy: an entry in `.trivyignore.yaml` with a `statement:`.
 
 ## Register
 
-_No accepted findings yet._
+### SEC-ACCEPT-001: CVE-2025-47273 in pip's vendored pkg_resources
+
+- **Tool / rule:** Trivy / CVE-2025-47273 (setuptools 70.3.0, HIGH, fix 78.1.1)
+- **Location:** `pip/_vendor/pkg_resources` inside the validator image
+  (pip ≥ 25 declares `setuptools==70.3.0` in its `vendor.txt`)
+- **Classification:** accepted risk (not exploitable here)
+- **Rationale:** the finding is pip's vendored copy, not an installed
+  setuptools — the Dockerfile installs real `setuptools>=78.1.1` in the
+  same layer. The vendored copy is never imported by the app, and the
+  CVE (path traversal in `PackageIndex.download`) requires
+  easy_install/package_index usage. Same acceptance as crl-monitor's
+  register entry for this CVE.
+- **Handling:** `.trivyignore.yaml` entry, applied in ci.yml,
+  release.yml and cve-watch.yml.
+- **Revisit trigger:** a pip release whose `vendor.txt` bumps
+  pkg_resources/setuptools to ≥ 78.1.1 — then remove the entry.
+- **Mirrored issue:** #27 (label: accepted-risk)
 
 <!-- Template:
 
