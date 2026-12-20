@@ -1,0 +1,76 @@
+# Weekly GHCR retention for the validator-app package.
+#
+# Every release pushes a :vYYYY.MM.DD-N image, so versions accumulate
+# forever without this. Policy:
+#   - NEVER delete untagged versions (multi-arch/attestation child
+#     manifests are untagged but still referenced).
+#   - Keep anything tagged :latest.
+#   - Keep any version whose tag still has a PUBLISHED GitHub release
+#     (old releases stay pullable).
+#   - Delete tagged versions older than 30 days with no published release
+#     — i.e. leftovers from superseded "questionable" draft builds.
+name: ghcr-prune
+
+on:
+  schedule:
+    - cron: "37 11 * * 1" # weekly, minute jittered off the top of the hour
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    permissions:
+      # contents: write only so the token can SEE draft releases (the API
+      # hides drafts without push access); nothing here writes contents.
+      # A pending "questionable" draft must keep its image pullable.
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      PKG: certificatevalidator%2Fvalidator-app
+    steps:
+      - name: Delete stale unreleased image versions
+        run: |
+          cutoff=$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          # Tags of ALL releases, drafts included — any such tag is kept.
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[].tag_name' > release-tags.txt || true
+          gh api --paginate "users/$OWNER/packages/container/$PKG/versions?per_page=100" \
+            2>/dev/null \
+            | jq -c '.[] | {id: .id, created: .created_at, tags: .metadata.container.tags}' \
+            | while IFS= read -r v; do
+            id=$(printf '%s' "$v" | jq -r .id)
+            created=$(printf '%s' "$v" | jq -r .created)
+            ntags=$(printf '%s' "$v" | jq '.tags | length')
+
+            # Untagged = child manifest (arch layers, SBOM, provenance): keep.
+            [ "$ntags" -eq 0 ] && continue
+            # Age guard.
+            [ "$(printf '%s\n%s\n' "$created" "$cutoff" | sort | head -1)" = "$created" ] || continue
+            # :latest guard.
+            if printf '%s' "$v" | jq -e '.tags | index("latest")' >/dev/null; then
+              continue
+            fi
+            # Release guard: keep if ANY tag has a release (draft or published).
+            keep=false
+            for t in $(printf '%s' "$v" | jq -r '.tags[]'); do
+              if grep -Fxq "$t" release-tags.txt; then
+                keep=true; break
+              fi
+            done
+            [ "$keep" = "true" ] && continue
+
+            tags=$(printf '%s' "$v" | jq -r '.tags | join(", ")')
+            if gh api -X DELETE "users/$OWNER/packages/container/$PKG/versions/$id" >/dev/null 2>&1; then
+              echo "Deleted version $id (tags: $tags, created $created)"
+              echo "- Deleted \`$tags\` (created $created)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::Could not delete version $id (tags: $tags)"
+            fi
+          done
+          echo "Prune complete." >> "$GITHUB_STEP_SUMMARY"

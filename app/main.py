@@ -13,20 +13,28 @@ The routing (which CAs the browser was offered) is decided at the nginx layer
 by the piv vs piv-any vhost. This app only sees whatever cert the user picked.
 """
 
+import json
+import logging
 import os
+import re
+import secrets
+import sys
 import urllib.parse
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
+# pyhanko-certvalidator works on asn1crypto certificate objects, so certs
+# parsed with `cryptography` are converted (via DER) before validation.
+from asn1crypto import x509 as asn1_x509
+
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.x509.oid import ExtensionOID, NameOID
 
 # pyhanko-certvalidator does path building + OCSP + CRL in one library.
 from pyhanko_certvalidator import CertificateValidator, ValidationContext
-from pyhanko_certvalidator.registry import SimpleCertificateStore
 from pyhanko_certvalidator.errors import PathValidationError, RevokedError
 
 app = FastAPI(title="PIV Certificate Validator")
@@ -54,6 +62,97 @@ PIV_POLICY_OIDS = {
 
 # PIV NACI / FASC-N and UUID live in the SAN as otherName; PIV auth EKU:
 PIV_AUTH_EKU = "2.16.840.1.101.3.6.6"
+
+# Optional defence-in-depth against header forgery: when set, every request
+# except /healthz must carry a matching X-Proxy-Secret header, which only the
+# mTLS-terminating proxy is configured to send. Empty/unset disables the check.
+PROXY_SHARED_SECRET = os.environ.get("PROXY_SHARED_SECRET", "")
+
+# Certificates arrive via headers; no legitimate request needs a body.
+MAX_BODY_BYTES = 1 * 1024 * 1024
+
+# Control characters (CR/LF included) are stripped from header-derived values
+# before they reach logs or responses (log injection, CWE-117).
+_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+_SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+    # The app serves JSON only, so the CSP can deny everything outright.
+    (
+        "Content-Security-Policy",
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+    ),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+)
+
+# One JSON line per validation attempt, to stdout (docker logs). The handler
+# is rebound on every import so a reloaded module writes to the current
+# sys.stdout (the logger object itself is a process-wide singleton).
+_audit_logger = logging.getLogger("audit")
+for _stale in list(_audit_logger.handlers):
+    _audit_logger.removeHandler(_stale)
+_audit_handler = logging.StreamHandler(sys.stdout)
+_audit_handler.setFormatter(logging.Formatter("%(message)s"))
+_audit_logger.addHandler(_audit_handler)
+_audit_logger.setLevel(logging.INFO)
+_audit_logger.propagate = False
+
+
+def _clean(value):
+    """Strip control characters from untrusted strings bound for logs/output."""
+    if isinstance(value, str):
+        return _CTRL_CHARS.sub(" ", value)
+    return value
+
+
+def _audit(username, verdict, reason, cert_details=None):
+    entry = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "event": "validation_attempt",
+        "username": _clean(username),
+        "verdict": _clean(verdict),
+        "reason": _clean(reason),
+        "cert_subject": None,
+        "cert_issuer": None,
+        "cert_serial": None,
+    }
+    if cert_details:
+        entry["cert_subject"] = _clean(cert_details.get("subject"))
+        entry["cert_issuer"] = _clean(cert_details.get("issuer"))
+        entry["cert_serial"] = _clean(cert_details.get("serial_number"))
+    _audit_logger.info(json.dumps(entry))
+
+
+@app.middleware("http")
+async def _hardening(request: Request, call_next):
+    if PROXY_SHARED_SECRET and request.url.path != "/healthz":
+        supplied = request.headers.get("x-proxy-secret", "")
+        if not secrets.compare_digest(
+            supplied.encode("utf-8", "replace"), PROXY_SHARED_SECRET.encode("utf-8")
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "result": "FORBIDDEN",
+                    "reason": "Request did not come through the trusted proxy.",
+                },
+            )
+
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit():
+        if int(content_length) > MAX_BODY_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={"result": "ERROR", "reason": "Request body too large."},
+            )
+
+    response = await call_next(request)
+    for header, value in _SECURITY_HEADERS:
+        response.headers.setdefault(header, value)
+    return response
 
 
 def _load_certs_from_dir(path):
@@ -85,9 +184,9 @@ def _check_rbac(request: Request):
     cannot be forged by a direct client. If that assumption ever breaks, this
     check is worthless -- so keep the container off any public interface.
     """
-    username = request.headers.get("x-authentik-username")
-    email = request.headers.get("x-authentik-email")
-    raw_groups = request.headers.get("x-authentik-groups", "")
+    username = _clean(request.headers.get("x-authentik-username"))
+    email = _clean(request.headers.get("x-authentik-email"))
+    raw_groups = _clean(request.headers.get("x-authentik-groups", ""))
     groups = [g.strip() for g in raw_groups.split(GROUP_SEPARATOR) if g.strip()]
 
     identity = {"username": username, "email": email, "groups": groups}
@@ -113,6 +212,13 @@ def _read_client_cert(request: Request):
         return cert, verify
     except Exception:
         return None, verify
+
+
+def _to_asn1(cert: x509.Certificate) -> asn1_x509.Certificate:
+    """Convert a `cryptography` certificate to asn1crypto for pyhanko."""
+    return asn1_x509.Certificate.load(
+        cert.public_bytes(serialization.Encoding.DER)
+    )
 
 
 def _fingerprint(cert):
@@ -186,7 +292,7 @@ def _extract_details(cert: x509.Certificate) -> dict:
     return d
 
 
-def _validate(cert: x509.Certificate) -> dict:
+async def _validate(cert: x509.Certificate) -> dict:
     """Path-build to an FPKI anchor and check revocation (OCSP, then CRL)."""
     anchors = _load_certs_from_dir(TRUST_DIR)
     if not anchors:
@@ -197,23 +303,25 @@ def _validate(cert: x509.Certificate) -> dict:
         }
 
     intermediates = _load_certs_from_dir(INTERMEDIATE_DIR)
-    store = SimpleCertificateStore()
-    for c in intermediates:
-        store.register(c)
+
+    asn1_anchors = [_to_asn1(c) for c in anchors]
+    asn1_intermediates = [_to_asn1(c) for c in intermediates]
 
     vc = ValidationContext(
-        trust_roots=anchors,
-        other_certs=intermediates,
+        trust_roots=asn1_anchors,
+        other_certs=asn1_intermediates,
         allow_fetching=True,          # fetch AIA/CRL over the network
         revocation_mode="hard-fail",  # a cert with no reachable revocation info fails
     )
 
     validator = CertificateValidator(
-        cert, intermediate_certs=intermediates, validation_context=vc
+        _to_asn1(cert),
+        intermediate_certs=asn1_intermediates,
+        validation_context=vc,
     )
 
     try:
-        path = validator.validate_usage(key_usage=set())
+        path = await validator.async_validate_usage(key_usage=set())
         chain = [c.subject.human_friendly for c in path]
         return {
             "result": "VALID",
@@ -237,6 +345,7 @@ async def debug(request: Request, certDetailsOnly: str | None = None):
     # validator entirely" posture.
     allowed, identity = _check_rbac(request)
     if not allowed:
+        _audit(identity["username"], "FORBIDDEN", "RBAC denied")
         return JSONResponse(
             status_code=403,
             content={
@@ -260,6 +369,7 @@ async def debug(request: Request, certDetailsOnly: str | None = None):
     who = {"username": identity["username"], "email": identity["email"]}
 
     if cert is None:
+        _audit(identity["username"], "NONE", "No certificate provided")
         payload = {
             "result": "NONE",
             "reason": "No certificate provided by the browser.",
@@ -271,6 +381,7 @@ async def debug(request: Request, certDetailsOnly: str | None = None):
     details = _extract_details(cert)
 
     if details_only:
+        _audit(identity["username"], "DETAILS", "Details view", details)
         payload = {
             "mode": "details",
             "certificate": details,
@@ -278,7 +389,13 @@ async def debug(request: Request, certDetailsOnly: str | None = None):
             "authenticated_user": who,
         }
     else:
-        result = _validate(cert)
+        result = await _validate(cert)
+        _audit(
+            identity["username"],
+            result.get("result", "ERROR"),
+            result.get("reason", ""),
+            details,
+        )
         payload = {
             "mode": "validate",
             "certificate": details,

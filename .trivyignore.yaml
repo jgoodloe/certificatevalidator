@@ -1,0 +1,14 @@
+# Trivy ignore file (YAML format).
+#
+# Every entry MUST carry a `statement:` explaining why the finding is
+# accepted, and a matching row in docs/security/accepted-findings.md.
+# Entries are reviewed at every release; remove them as soon as the
+# upstream fix ships.
+#
+# Format:
+# vulnerabilities:
+#   - id: CVE-YYYY-NNNNN
+#     statement: >-
+#       Why this is accepted (affected component, why it is not
+#       exploitable here, revisit trigger).
+vulnerabilities: []

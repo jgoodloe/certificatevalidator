@@ -1,0 +1,46 @@
+name: Bug report
+description: Something is broken or behaving unexpectedly.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version / image tag
+      description: e.g. ghcr.io/jgoodloe/certificatevalidator/validator-app:v2026.12.20-6, or the commit if running from source.
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Deployment mode
+      options:
+        - Mode A — Nginx Proxy Manager terminates mTLS
+        - Mode B — standalone mtls-nginx (compose profile)
+        - Other / running from source
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: >-
+        docker logs output, nginx/NPM logs, etc. REDACT hostnames, tokens,
+        certificate subjects and anything else you consider sensitive
+        before pasting.
+      render: text

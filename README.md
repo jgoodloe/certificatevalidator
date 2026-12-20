@@ -144,11 +144,30 @@ project updated with no routine intervention:
   `nginx`/`python` images in `docker-compose.yml` and `app/Dockerfile`, the
   Python packages in `app/requirements.txt` (grouped), and the pinned
   workflow actions.
-- **CI** (`.github/workflows/ci.yml`, check name `validate`) validates both
-  compose modes, builds the app image, and smoke-tests it on every PR.
+- **CI** (`.github/workflows/ci.yml`) runs on every PR: the pytest suite
+  (`tests/`, installed with `--require-hashes` from the locked
+  requirements), SAST (Bandit blocking, Semgrep advisory), both compose
+  modes, an image build + container smoke test (health **and** non-root
+  uid), and the CVE gate. The ruleset's required check is the aggregate
+  `validate` job, which only goes green when every job passed.
 - **Auto-merge** (`.github/workflows/dependabot-automerge.yml`) approves and
   auto-merges Dependabot PRs once `validate` is green — **minor/patch only**;
   major bumps stay open for review.
+- **CI watchdog** (`.github/workflows/ci-health.yml`) keeps one `ci-health`
+  issue open while the default branch is red (a red default branch silently
+  blocks auto-merge) and closes it on the next green run.
+- **More PR gates**: `dependency-review.yml` blocks bumps that introduce
+  known HIGH/CRITICAL advisories; `workflow-lint.yml` (actionlint + zizmor)
+  gates changes to `.github/**`; `security-review.yml` posts an advisory
+  Claude security review when an `ANTHROPIC_API_KEY` secret exists (skips
+  cleanly otherwise).
+- **Scanning**: `codeql.yml` (Python + Actions, security-extended) and
+  `scorecard.yml` (OpenSSF Scorecard) feed the Security tab;
+  `security-digest.yml` maintains a single daily-updated issue summarizing
+  all open alerts so nothing accumulates unseen.
+- **GHCR retention** (`.github/workflows/ghcr-prune.yml`) deletes image
+  versions older than 30 days that have no release (draft or published);
+  `:latest` and all released tags are kept.
 - **FPKI watchdog** (`.github/workflows/fpki-source-check.yml`) re-runs the
   fetch script against GSA monthly. If GSA moves/breaks the files the run
   fails (GitHub emails you); its job summary logs the bundle hash, so the
@@ -186,11 +205,12 @@ Nothing becomes a release unless everything passes. The pipeline
 vulnerability in the deployed image:
 
 ```
-build (--pull: patched base image)
+build (pull: patched base image; digest-pinned python:3.12-slim)
   -> smoke test (container really serves /healthz)
   -> CVE scan (pip-audit + Trivy, HIGH/CRITICAL)
   -> verdict:
-     pass          -> push ghcr image :vTAG + :latest, publish release
+     pass          -> push ghcr image :vTAG + :latest (with SBOM +
+                      provenance attestation), publish release
      questionable  -> vulns with NO released fix: push :vTAG only, create a
                       DRAFT release, open an issue assigned to you — YOU
                       decide; publishing the draft retags :latest
@@ -217,7 +237,13 @@ build (--pull: patched base image)
 **One-time setup:** *Settings → Advanced Security*: enable **Dependency
 graph** and **Dependabot security updates** — that's what turns "a patched
 library exists" into an immediate PR instead of waiting for the weekly
-schedule. Optionally make the GHCR package public (Packages → package →
+schedule. Also enable **Private vulnerability reporting** (it's where
+`SECURITY.md` sends reporters), and leave CodeQL **default setup OFF**
+(this repo ships its own `codeql.yml`; default setup conflicts with it).
+Optional secrets: `ANTHROPIC_API_KEY` (turns on the Claude PR security
+review), `SECURITY_DIGEST_TOKEN` (fine-grained PAT, this repo only,
+*Dependabot alerts: read* — lets the daily digest include Dependabot
+alerts). Optionally make the GHCR package public (Packages → package →
 settings), or `docker login ghcr.io` on the host with a `read:packages` PAT.
 
 **Deploying a release** on the host (instead of building locally):
@@ -240,10 +266,27 @@ docker compose -f docker-compose.yml -f docker-compose.release.yml up -d
   `X-Authentik-*` headers it receives, so the mTLS-terminating proxy must be
   the only thing that can reach it. `docker-compose.yml` doesn't publish its
   port; keep it that way, and be deliberate about what else is attached to the
-  networks it joins.
-- `revocation_mode` is `hard-fail`: a cert whose OCSP/CRL can't be reached is
-  treated as INVALID. Switch to `soft-fail` in `main.py` if you want the
-  opposite for testing.
+  networks it joins. For defence in depth, set `PROXY_SHARED_SECRET` (see
+  `.env.example`) and uncomment the matching `X-Proxy-Secret` line in the
+  nginx configs: the app then rejects anything that didn't come through your
+  proxy, even if something else reaches its network.
+- **Container hardening:** the image is digest-pinned, dependency installs
+  are hash-verified (`app/requirements*.txt` are compiled lockfiles — edit
+  `app/requirements*.in` and recompile with the `uv pip compile` command in
+  each header), and the container runs as non-root uid 10001 with a
+  read-only filesystem, all capabilities dropped, and resource limits (see
+  `docker-compose.yml`).
+- `revocation_mode` is `hard-fail`: a cert whose declared OCSP/CRL endpoints
+  can't be reached is treated as INVALID. One nuance the test suite pins
+  down (`tests/test_validation.py`): a chain that declares **no** CDP/AIA
+  endpoints at all validates *without* any revocation check — hard-fail only
+  fails declared-but-unreachable sources. Real FPKI certs always declare
+  revocation endpoints, so this only matters for hand-rolled test CAs.
+- **Tests:** `pip install --require-hashes -r app/requirements.txt -r
+  app/requirements-dev.txt && python -m pytest tests -q` — 39 tests cover
+  the validation engine (against an in-memory test CA with a local CRL
+  responder), trust-store loading, RBAC, the proxy-secret check, security
+  headers, audit logging, and the build contract.
 - The app returns JSON. Add an HTML template in `_render()` if you want a
   browser-friendly result page.
 - Reuse your `ocspcrltesting` OCSP/CRL responders as the revocation sources by

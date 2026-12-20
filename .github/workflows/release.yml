@@ -5,12 +5,13 @@
 # in the released image.
 #
 # Nothing is released unless EVERYTHING passes:
-#   build (with --pull, so patched base images are picked up)
+#   build (with pull: true, so patched base images are picked up)
 #   -> container smoke test (real HTTP check against /healthz)
 #   -> CVE scan (pip-audit + Trivy, HIGH/CRITICAL)
 #
 # Outcomes:
-#   pass         -> image pushed to GHCR (:vTAG and :latest) + release published
+#   pass         -> image pushed to GHCR (:vTAG and :latest, with SBOM +
+#                   provenance attestation) + release published
 #   questionable -> vulnerabilities with NO released fix: image pushed (:vTAG
 #                   only), DRAFT release created, issue alerts the owner, who
 #                   decides; publishing the draft promotes it (see
@@ -34,9 +35,7 @@ on:
         default: manual run
 
 permissions:
-  contents: write
-  packages: write
-  issues: write
+  contents: read
 
 concurrency:
   group: release
@@ -51,19 +50,38 @@ env:
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write       # gh release create
+      packages: write       # push to GHCR
+      issues: write         # alert/close issues
+      id-token: write       # provenance attestation (sigstore)
+      attestations: write   # provenance attestation
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Compute version tag
         id: ver
         run: echo "tag=v$(date -u +%Y.%m.%d)-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
-      - name: Build image (--pull picks up patched base images)
-        run: docker build --pull -t "$IMAGE:${{ steps.ver.outputs.tag }}" ./app
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build candidate image (pulls patched base images)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./app
+          load: true
+          pull: true
+          tags: ${{ env.IMAGE }}:${{ steps.ver.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Smoke test the running container
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          docker run -d --name candidate -p 8000:8000 "$IMAGE:${{ steps.ver.outputs.tag }}"
+          docker run -d --name candidate -p 8000:8000 "$IMAGE:$TAG"
           if ! curl -fsS --retry 10 --retry-delay 2 --retry-all-errors \
                http://localhost:8000/healthz; then
             echo "::error::smoke test failed; container logs follow"
@@ -90,18 +108,47 @@ jobs:
         id: gate
         run: ./scripts/security-gate.sh pip-audit.json trivy.json
 
+      - name: Log in to GHCR
+        if: contains(fromJSON('["pass","questionable"]'), steps.gate.outputs.verdict)
+        env:
+          GH_USER: ${{ github.actor }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GH_USER" --password-stdin
+
+      # The push rebuilds via buildx (cache hit: identical layers) because
+      # SBOM + provenance attestations only materialize on push.
+      - name: Push image (gate passed — :vTAG + :latest)
+        id: push_pass
+        if: steps.gate.outputs.verdict == 'pass'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./app
+          push: true
+          pull: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.ver.outputs.tag }}
+            ${{ env.IMAGE }}:latest
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+
+      - name: Attest build provenance
+        if: steps.gate.outputs.verdict == 'pass'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push_pass.outputs.digest }}
+          push-to-registry: true
+
       - name: Publish release (gate passed)
         if: steps.gate.outputs.verdict == 'pass'
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          REASON: ${{ inputs.reason || '' }}
         run: |
-          TAG='${{ steps.ver.outputs.tag }}'
-          echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
-          docker tag "$IMAGE:$TAG" "$IMAGE:latest"
-          docker push "$IMAGE:$TAG"
-          docker push "$IMAGE:latest"
           {
             echo "Image: \`$IMAGE:$TAG\` (also \`:latest\`)"
             echo "Commit: ${{ github.sha }}"
-            echo "Trigger: ${{ github.event_name }} ${{ inputs.reason || '' }}"
+            echo "Trigger: ${{ github.event_name }} $REASON"
             echo
             cat security-summary.md
           } > release-notes.md
@@ -112,12 +159,23 @@ jobs:
             gh issue close "$n" --comment "Resolved: release $TAG passed every gate and was published."
           done
 
+      - name: Push image (questionable — :vTAG only, :latest untouched)
+        if: steps.gate.outputs.verdict == 'questionable'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./app
+          push: true
+          pull: true
+          tags: ${{ env.IMAGE }}:${{ steps.ver.outputs.tag }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+
       - name: Draft release + ask the owner (no fix released for findings)
         if: steps.gate.outputs.verdict == 'questionable'
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          TAG='${{ steps.ver.outputs.tag }}'
-          echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
-          docker push "$IMAGE:$TAG"   # versioned image only; :latest untouched
           {
             echo "Image: \`$IMAGE:$TAG\` (NOT tagged latest)"
             echo "Commit: ${{ github.sha }}"

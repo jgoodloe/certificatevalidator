@@ -9,7 +9,7 @@ on:
     types: [published]
 
 permissions:
-  packages: write
+  contents: read
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}/validator-app
@@ -17,11 +17,17 @@ env:
 jobs:
   retag-latest:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_USER: ${{ github.actor }}
     steps:
       - name: Retag released image as latest
         run: |
-          TAG='${{ github.event.release.tag_name }}'
-          echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GH_USER" --password-stdin
           if ! docker pull "$IMAGE:$TAG"; then
             echo "::error::No image $IMAGE:$TAG found for this release — was it created outside release.yml?"
             exit 1

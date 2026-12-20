@@ -1,0 +1,9 @@
+# Dev/test dependencies. These must be hashed too: installing them together
+# with requirements.txt puts pip in --require-hashes mode, which refuses any
+# unhashed requirement. Compile with:
+#   uv pip compile requirements-dev.in --generate-hashes --universal --constraint requirements.txt -o requirements-dev.txt
+pytest==9.2.0
+pytest-timeout==2.4.0
+
+# TestClient transport for the FastAPI test suite.
+httpx==0.28.1

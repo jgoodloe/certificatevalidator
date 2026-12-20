@@ -1,5 +1,6 @@
 # CI gate for auto-merged updates: if this passes, a Dependabot bump is
-# considered safe to land. Required-check name for rulesets: "validate".
+# considered safe to land. The branch ruleset requires the aggregate job
+# "validate", which fails unless every other job here succeeded.
 name: ci
 
 on:
@@ -8,11 +9,64 @@ on:
     branches: [main, master, claude/project-build-bqm2qy]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  validate:
+  # Unit/integration test suite against the hash-locked dependency set.
+  test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install locked dependencies (hash-verified)
+        run: >
+          python -m pip install --require-hashes
+          -r app/requirements.txt -r app/requirements-dev.txt
+
+      - name: Run test suite
+        run: python -m pytest tests -q
+
+  # Static security analysis. Bandit blocks; accepted findings are
+  # suppressed at the call site with "# nosec <ID>" and recorded in
+  # docs/security/accepted-findings.md — never by loosening the threshold.
+  # Semgrep is advisory (log-only).
+  sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Bandit (blocking)
+        run: |
+          python -m pip install -q bandit
+          bandit -r app/ --severity-level medium --confidence-level medium
+
+      - name: Semgrep (advisory)
+        continue-on-error: true
+        run: |
+          python -m pip install -q semgrep
+          semgrep scan --config p/python --config p/secrets app/
+
+  # Compose sanity, image build, container smoke test, CVE gate.
+  build-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Validate compose files (both modes)
         run: |
@@ -22,8 +76,21 @@ jobs:
       - name: Build validator-app image
         run: docker build -t validator-app ./app
 
-      - name: Smoke-test the app imports
-        run: docker run --rm validator-app python -c "import main; print('validator-app imports OK')"
+      - name: Smoke-test the running container (health + non-root)
+        run: |
+          docker run -d --name candidate -p 8000:8000 validator-app
+          if ! curl -fsS --retry 30 --retry-delay 2 --retry-all-errors \
+               http://localhost:8000/healthz; then
+            echo "::error::smoke test failed; container logs follow"
+            docker logs candidate
+            exit 1
+          fi
+          uid=$(docker exec candidate id -u)
+          if [ "$uid" != "10001" ]; then
+            echo "::error::container runs as uid $uid, expected non-root uid 10001"
+            exit 1
+          fi
+          docker rm -f candidate
 
       # --- CVE gate: a PR introducing fixable HIGH/CRITICAL vulns fails CI,
       # so it can neither auto-merge nor be released. Findings with no
@@ -32,7 +99,8 @@ jobs:
       - name: pip-audit (Python dependency CVEs)
         run: |
           python3 -m pip install -q pip-audit
-          pip-audit -r app/requirements.txt -f json -o pip-audit.json || true
+          pip-audit -r app/requirements.txt -r app/requirements-dev.txt \
+            -f json -o pip-audit.json || true
 
       - name: Trivy scan (image + OS package CVEs)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0 (SHA-pinned: tags were force-pushed in the 2026-03 supply-chain incident)
@@ -52,3 +120,25 @@ jobs:
         run: |
           echo "::error::Fixable HIGH/CRITICAL vulnerabilities — see security gate summary."
           exit 1
+
+  # Aggregate gate. The branch ruleset requires exactly this check name;
+  # it fails unless every job above succeeded (skipped/cancelled also fail).
+  validate:
+    needs: [test, sast, build-scan]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail unless every job succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS"
+          echo "$RESULTS" | python3 -c '
+          import json, sys
+          needs = json.load(sys.stdin)
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] != "success"}
+          if bad:
+              print(f"::error::jobs did not succeed: {bad}")
+              sys.exit(1)
+          print("all jobs green")
+          '

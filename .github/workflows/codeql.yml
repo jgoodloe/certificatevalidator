@@ -1,0 +1,47 @@
+# CodeQL static analysis (Python + GitHub Actions workflows).
+# Results land in the Security tab. Requires GitHub code scanning to be
+# available (free for public repos). If "default setup" is ever enabled in
+# Settings > Advanced Security, disable it — it conflicts with this
+# advanced-setup workflow.
+name: codeql
+
+on:
+  push:
+    branches: [main, master, claude/project-build-bqm2qy]
+  pull_request:
+  schedule:
+    - cron: "52 4 * * 2" # weekly, minute jittered off the top of the hour
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: python
+            build-mode: none
+          - language: actions
+            build-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          queries: security-extended
+
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"

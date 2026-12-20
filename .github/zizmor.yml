@@ -1,0 +1,9 @@
+# zizmor configuration. Hash-pinning of actions is enforced by zizmor's
+# default unpinned-uses audit — nothing to configure for that.
+rules:
+  dangerous-triggers:
+    # ci-health.yml uses workflow_run, but never checks out or executes
+    # code from the triggering ref: it only reads the run's conclusion,
+    # passed through env, to open/close a tracking issue.
+    ignore:
+      - ci-health.yml

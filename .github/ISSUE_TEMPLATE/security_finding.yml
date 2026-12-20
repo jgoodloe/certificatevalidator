@@ -1,0 +1,40 @@
+name: Security hardening finding
+description: NON-exploitable hardening suggestion (defense in depth, config, headers, ...).
+labels: [security]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        ⚠️ **If this is exploitable, stop here** and use
+        [private vulnerability reporting](https://github.com/jgoodloe/certificatevalidator/security/advisories/new)
+        instead. This template is only for hardening improvements that do
+        not put anyone at risk when discussed publicly.
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - Low
+        - Medium
+        - High (consider private reporting instead)
+    validations:
+      required: true
+  - type: textarea
+    id: location
+    attributes:
+      label: Location
+      description: File and line, config file, or workflow — e.g. `app/main.py:100`.
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What is weak and why it matters. A CWE reference helps if you know one.
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: Suggested fix
+      render: text

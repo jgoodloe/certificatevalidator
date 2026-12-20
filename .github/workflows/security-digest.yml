@@ -1,0 +1,118 @@
+# Daily digest of open security alerts, maintained as ONE issue so alerts
+# in the Security tab (which sends no notifications by default) cannot
+# accumulate unseen.
+#
+#   - Code scanning alerts (CodeQL, Trivy/zizmor SARIF) via GITHUB_TOKEN.
+#   - Dependabot alerts need a SECURITY_DIGEST_TOKEN secret (fine-grained
+#     PAT, this repo only, permission: Dependabot alerts read-only) —
+#     GITHUB_TOKEN has no scope for them. Without the secret the digest
+#     still runs and links the tab instead.
+#
+# Behavior: counts change -> issue title/body updated + a comment (so
+# watchers get a notification). Zero alerts -> issue closed. No change ->
+# silent.
+name: security-digest
+
+on:
+  schedule:
+    - cron: "48 10 * * *" # daily, minute jittered off the top of the hour
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      security-events: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      DIGEST_TOKEN: ${{ secrets.SECURITY_DIGEST_TOKEN }}
+      SERVER: ${{ github.server_url }}
+    steps:
+      - name: Build and post the digest
+        run: |
+          # --- code scanning alerts (404 => scanning not set up yet) ---
+          code='[]'
+          if out=$(gh api --paginate "repos/$GH_REPO/code-scanning/alerts?state=open&per_page=100" 2>/dev/null); then
+            code=$(printf '%s' "$out" | jq -s 'add // []')
+          fi
+
+          # --- dependabot alerts (needs the PAT) ---
+          dep='[]'; dep_note=""
+          if [ -n "$DIGEST_TOKEN" ]; then
+            if out=$(GH_TOKEN="$DIGEST_TOKEN" gh api --paginate "repos/$GH_REPO/dependabot/alerts?state=open&per_page=100" 2>/dev/null); then
+              dep=$(printf '%s' "$out" | jq -s 'add // []')
+            else
+              dep_note="(Dependabot alerts could not be read — check the SECURITY_DIGEST_TOKEN secret.)"
+            fi
+          else
+            dep_note="(Dependabot alerts not included: add a SECURITY_DIGEST_TOKEN secret — fine-grained PAT with Dependabot alerts: read — or check $SERVER/$GH_REPO/security/dependabot manually.)"
+          fi
+
+          code_total=$(printf '%s' "$code" | jq 'length')
+          dep_total=$(printf '%s' "$dep" | jq 'length')
+          total=$((code_total + dep_total))
+          crit=$(printf '%s' "$code" | jq '[.[] | select(.rule.security_severity_level == "critical")] | length')
+          crit=$((crit + $(printf '%s' "$dep" | jq '[.[] | select(.security_advisory.severity == "critical")] | length') ))
+          high=$(printf '%s' "$code" | jq '[.[] | select(.rule.security_severity_level == "high")] | length')
+          high=$((high + $(printf '%s' "$dep" | jq '[.[] | select(.security_advisory.severity == "high")] | length') ))
+
+          title="Security digest: $total open alert(s) ($crit critical, $high high)"
+          {
+            echo "Automated daily digest of open security alerts."
+            echo
+            echo "## Code scanning ($code_total open)"
+            if [ "$code_total" -gt 0 ]; then
+              echo
+              echo "| Severity | Rule | Location |"
+              echo "|---|---|---|"
+              printf '%s' "$code" | jq -r '.[:20][] | "| \(.rule.security_severity_level // .rule.severity // "?") | \(.rule.id) | \(.most_recent_instance.location.path // "?"):\(.most_recent_instance.location.start_line // "?") |"'
+              [ "$code_total" -gt 20 ] && echo "… and $((code_total - 20)) more."
+            fi
+            echo
+            echo "[All code scanning alerts]($SERVER/$GH_REPO/security/code-scanning)"
+            echo
+            echo "## Dependabot ($dep_total open) $dep_note"
+            if [ "$dep_total" -gt 0 ]; then
+              echo
+              echo "| Severity | Package | Advisory |"
+              echo "|---|---|---|"
+              printf '%s' "$dep" | jq -r '.[:20][] | "| \(.security_advisory.severity) | \(.dependency.package.name) | \(.security_advisory.ghsa_id) |"'
+              [ "$dep_total" -gt 20 ] && echo "… and $((dep_total - 20)) more."
+            fi
+            echo
+            echo "[All Dependabot alerts]($SERVER/$GH_REPO/security/dependabot)"
+          } > body.md
+
+          gh label create security-digest --force \
+            --color D93F0B --description "Open security alerts digest" || true
+          num=$(gh issue list --label security-digest --state open \
+                  --json number --jq '.[0].number // empty')
+
+          if [ "$total" -eq 0 ]; then
+            if [ -n "$num" ]; then
+              gh issue close "$num" --comment "All security alerts are resolved — closing the digest."
+            else
+              echo "No alerts, no open digest — nothing to do."
+            fi
+            exit 0
+          fi
+
+          if [ -n "$num" ]; then
+            old_title=$(gh issue view "$num" --json title --jq .title)
+            if [ "$old_title" = "$title" ]; then
+              echo "No change in alert counts — leaving issue #$num as is."
+            else
+              gh issue edit "$num" --title "$title" --body-file body.md
+              gh issue comment "$num" --body "Alert counts changed: now $total open ($crit critical, $high high)."
+            fi
+          else
+            gh issue create --title "$title" --label security-digest \
+              --assignee "$OWNER" --body-file body.md
+          fi

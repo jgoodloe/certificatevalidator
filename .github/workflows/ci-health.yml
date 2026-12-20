@@ -1,0 +1,79 @@
+# Watchdog for a red default branch.
+#
+# A failing ci on the default branch silently blocks Dependabot auto-merge
+# (the required "validate" check never goes green), and nothing else says
+# so — this repo once sat red for weeks that way. This job keeps exactly
+# ONE "ci-health" issue open while the default branch is red and closes it
+# on the next green run.
+#
+# No checkout on purpose: workflow_run is a privileged trigger, and this
+# job must never execute code from the triggering ref. All event fields
+# pass through env.
+name: ci-health
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  track:
+    # Only the default branch's health matters; PR branches report
+    # through their own checks.
+    if: github.event.workflow_run.head_branch == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      RUN_EVENT: ${{ github.event.workflow_run.event }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+    steps:
+      - name: Open, update or close the ci-health issue
+        run: |
+          gh label create ci-health --force \
+            --color B60205 --description "CI is red on the default branch" || true
+          num=$(gh issue list --label ci-health --state open \
+                  --json number --jq '.[0].number // empty')
+          case "$CONCLUSION" in
+            failure|timed_out|startup_failure)
+              {
+                echo "ci concluded **$CONCLUSION** on \`$HEAD_BRANCH\`"
+                echo "(commit \`$HEAD_SHA\`, event: $RUN_EVENT)."
+                echo
+                echo "While the default branch is red, the required \"validate\""
+                echo "check keeps failing, so Dependabot auto-merge is blocked"
+                echo "and no release builds pass. Fix the branch, then this"
+                echo "issue closes itself on the next green run."
+                echo
+                echo "Run: $RUN_URL"
+              } > body.md
+              if [ -n "$num" ]; then
+                gh issue comment "$num" --body-file body.md
+                echo "Commented on existing ci-health issue #$num"
+              else
+                gh issue create --title "CI is failing on the default branch" \
+                  --label ci-health --assignee "$OWNER" --body-file body.md
+              fi
+              ;;
+            success)
+              if [ -n "$num" ]; then
+                gh issue close "$num" \
+                  --comment "Resolved: ci is green again on \`$HEAD_BRANCH\` (commit \`$HEAD_SHA\`). $RUN_URL"
+              else
+                echo "ci green and no open ci-health issue — nothing to do."
+              fi
+              ;;
+            *)
+              echo "Conclusion '$CONCLUSION' — nothing to do."
+              ;;
+          esac

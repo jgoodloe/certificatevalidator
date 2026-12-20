@@ -28,9 +28,15 @@ updates:
         applies-to: version-updates
         update-types: [minor, patch]
 
-  # Action pins in .github/workflows/
+  # Action pins in .github/workflows/ (SHA pins get bumped with their
+  # version comments). Grouped so a week's worth of action bumps lands as
+  # one PR instead of five.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     labels: [dependencies]
+    groups:
+      actions-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
